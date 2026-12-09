@@ -115,6 +115,7 @@ func newAnalyticsQueryCmd() *cobra.Command {
 		groupBy      string
 		aggregation  string
 		dataState    string
+		scope        string
 		all          bool
 	)
 	c := &cobra.Command{
@@ -151,7 +152,13 @@ Examples:
   gsc analytics query sc-domain:example.com --filter-group "query~brand,device=MOBILE" --filter-group "country=usa"
 
   # RE2 regex filter: pages under /blog/ or /guides/
-  gsc analytics query sc-domain:example.com --dimensions page --filter "page~~/(blog|guides)/"`,
+  gsc analytics query sc-domain:example.com --dimensions page --filter "page~~/(blog|guides)/"
+
+  # generative AI performance (AI Overviews / AI Mode): top pages, data from 2026-05-18
+  gsc analytics query sc-domain:example.com --scope generativeAi --dimensions page --limit 50
+
+  # generative AI clicks over time in Discover
+  gsc analytics query sc-domain:example.com --scope generativeAi --search-type discover --group-by date`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
@@ -161,12 +168,20 @@ Examples:
 			if err != nil {
 				return err
 			}
+			scope, err := normalizeScope(scope)
+			if err != nil {
+				return err
+			}
 			dims := parseCSV(dimensions)
 			if groupBy != "" && !contains(dims, groupBy) {
 				dims = append(dims, groupBy)
 			}
 			if len(dims) == 0 {
 				dims = []string{"query"}
+				if scope == client.ScopeGenerativeAI {
+					// No query-level breakdown exists for generative AI data.
+					dims = []string{"page"}
+				}
 			}
 			switch aggregation {
 			case "auto", "byPage", "byProperty":
@@ -228,11 +243,27 @@ Examples:
 				}
 				parsedGroups = append(parsedGroups, group)
 			}
+			var filterDims []string
+			for _, f := range filters {
+				df, err := parseFilter(f)
+				if err != nil {
+					return err
+				}
+				filterDims = append(filterDims, df.Dimension)
+			}
+			for _, g := range parsedGroups {
+				for _, df := range g {
+					filterDims = append(filterDims, df.Dimension)
+				}
+			}
+			if err := validateScope(scope, searchType, dims, filterDims, orderBy); err != nil {
+				return err
+			}
 			cc, identity, err := s.buildClient(ctx)
 			if err != nil {
 				return err
 			}
-			keyArgs := []string{start, end, strings.Join(dims, ","), strings.Join(filters, "|"), strings.Join(filterGroups, "|"), searchType, orderBy, fmt.Sprintf("%d", limit), fmt.Sprintf("%v", asc), rf.Compare, aggregation, dataState, fmt.Sprintf("all=%v", all), fmt.Sprintf("sorted=%v", sortRequested)}
+			keyArgs := []string{start, end, strings.Join(dims, ","), strings.Join(filters, "|"), strings.Join(filterGroups, "|"), searchType, orderBy, fmt.Sprintf("%d", limit), fmt.Sprintf("%v", asc), rf.Compare, aggregation, dataState, fmt.Sprintf("all=%v", all), fmt.Sprintf("sorted=%v", sortRequested), "scope=" + scope}
 			key := cache.Key("analytics.query", keyArgs, siteURL, identity)
 			data, meta, err := cachedOrCall(ctx, s, key, 15*time.Minute, func(ctx context.Context) (json.RawMessage, error) {
 				if all {
@@ -245,7 +276,7 @@ Examples:
 						if err != nil {
 							return nil, err
 						}
-						resp, err := runQuery(ctx, s, cc, siteURL, req)
+						resp, err := runQuery(ctx, s, cc, siteURL, scope, req)
 						if err != nil {
 							return nil, err
 						}
@@ -265,7 +296,7 @@ Examples:
 					if sortRequested {
 						sortRows(merged, orderBy, asc)
 					}
-					result := map[string]any{"rows": merged, "responseAggregationType": aggType}
+					result := map[string]any{"rows": merged, "responseAggregationType": aggType, "scope": scope}
 					if meta != nil {
 						result["metadata"] = meta
 					}
@@ -275,14 +306,14 @@ Examples:
 				if err != nil {
 					return nil, err
 				}
-				resp, err := runQuery(ctx, s, cc, siteURL, req)
+				resp, err := runQuery(ctx, s, cc, siteURL, scope, req)
 				if err != nil {
 					return nil, err
 				}
 				if sortRequested {
 					sortRows(resp.Rows, orderBy, asc)
 				}
-				result := map[string]any{"rows": resp.Rows, "responseAggregationType": resp.ResponseAggregationType}
+				result := map[string]any{"rows": resp.Rows, "responseAggregationType": resp.ResponseAggregationType, "scope": scope}
 				if resp.Metadata != nil {
 					result["metadata"] = resp.Metadata
 				}
@@ -292,7 +323,7 @@ Examples:
 						return nil, err
 					}
 					creq, _ := buildAnalyticsRequest(cs, ce, dims, filters, searchType, limit, orderBy, asc, dataState, aggregation, 0, parsedGroups)
-					cresp, err := runQuery(ctx, s, cc, siteURL, creq)
+					cresp, err := runQuery(ctx, s, cc, siteURL, scope, creq)
 					if err != nil {
 						return nil, err
 					}
@@ -317,7 +348,9 @@ Examples:
 				meta.Partial = true
 			}
 			// CSV rendering: one row per result row with dimension columns + metric columns.
-			cols := append(append([]string{}, dims...), "clicks", "impressions", "ctr", "position")
+			// Position is not reported for generative AI data.
+			metrics := metricColumns(scope)
+			cols := append(append([]string{}, dims...), metrics...)
 			rows := []output.Row{}
 			if r, ok := result["rows"].([]any); ok {
 				for _, raw := range r {
@@ -329,10 +362,14 @@ Examples:
 							row[d] = keys[i]
 						}
 					}
-					row["clicks"] = m["clicks"]
-					row["impressions"] = m["impressions"]
-					row["ctr"] = m["ctr"]
-					row["position"] = m["position"]
+					for _, k := range metrics {
+						// The API client omits zero metrics from JSON; show them as 0.
+						if v, ok := m[k]; ok {
+							row[k] = v
+						} else {
+							row[k] = 0
+						}
+					}
 					rows = append(rows, row)
 				}
 			}
@@ -340,12 +377,13 @@ Examples:
 		},
 	}
 	addRangeFlags(c, &rf)
-	c.Flags().StringVar(&dimensions, "dimensions", "", "comma list: query,page,country,device,searchAppearance,date,hour (default query)")
+	c.Flags().StringVar(&dimensions, "dimensions", "", "comma list: query,page,country,device,searchAppearance,date,hour (default query; page with --scope generativeAi)")
 	c.Flags().StringArrayVar(&filters, "filter", nil, "filter: <dim><op><value> where op is = != ~ !~ ~~ !~~ (repeatable)")
 	c.Flags().StringArrayVar(&filterGroups, "filter-group", nil, "OR-of-AND filter group: comma-separated filters form one AND group; repeat flag for OR (mutually exclusive with --filter)")
-	c.Flags().StringVar(&searchType, "search-type", "web", "web|image|video|news|discover|googleNews")
+	c.Flags().StringVar(&searchType, "search-type", "web", "web|webMultimodal|image|video|news|discover|googleNews")
+	c.Flags().StringVar(&scope, "scope", "overall", scopeFlagHelp)
 	c.Flags().Int64Var(&limit, "limit", 20, "row limit (max 25000)")
-	c.Flags().StringVar(&orderBy, "order-by", "clicks", "sort key: clicks|impressions|ctr|position (client-side; the API always selects the top --limit rows by clicks, so pair with --all to sort the full set)")
+	c.Flags().StringVar(&orderBy, "order-by", "clicks", "sort key: clicks|impressions|ctr|position (position unavailable with --scope generativeAi; client-side; the API always selects the top --limit rows by clicks, so pair with --all to sort the full set)")
 	c.Flags().BoolVar(&asc, "asc", false, "sort ascending (default descending)")
 	c.Flags().StringVar(&groupBy, "group-by", "", "shortcut to add a dimension (e.g. --group-by date for time-series)")
 	c.Flags().StringVar(&aggregation, "aggregation", "auto", "aggregation type: auto|byPage|byProperty")
@@ -359,6 +397,7 @@ func newAnalyticsOverviewCmd() *cobra.Command {
 	var searchType string
 	var aggregation string
 	var dataState string
+	var scope string
 	c := &cobra.Command{
 		Use:   "overview <url>",
 		Short: "Summary performance: totals for clicks/impressions/ctr/position",
@@ -369,7 +408,8 @@ Examples:
   gsc analytics overview sc-domain:example.com --range last-7d
   gsc analytics overview sc-domain:example.com --compare previous-year --output json
   gsc analytics overview sc-domain:example.com --data-state all
-  gsc analytics overview sc-domain:example.com --aggregation byProperty`,
+  gsc analytics overview sc-domain:example.com --aggregation byProperty
+  gsc analytics overview sc-domain:example.com --scope generativeAi --compare previous-period`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
@@ -377,6 +417,13 @@ Examples:
 			siteURL := args[0]
 			start, end, err := rf.resolve(s.Cfg.Defaults.Range)
 			if err != nil {
+				return err
+			}
+			scope, err := normalizeScope(scope)
+			if err != nil {
+				return err
+			}
+			if err := validateScope(scope, searchType, nil, nil, "clicks"); err != nil {
 				return err
 			}
 			cc, identity, err := s.buildClient(ctx)
@@ -393,23 +440,16 @@ Examples:
 			default:
 				return errs.New(errs.CodeInvalidArgs, "--data-state must be one of: final, all")
 			}
-			key := cache.Key("analytics.overview", []string{start, end, searchType, rf.Compare, aggregation, dataState}, siteURL, identity)
+			key := cache.Key("analytics.overview", []string{start, end, searchType, rf.Compare, aggregation, dataState, "scope=" + scope}, siteURL, identity)
 			data, meta, err := cachedOrCall(ctx, s, key, 15*time.Minute, func(ctx context.Context) (json.RawMessage, error) {
 				req, _ := buildAnalyticsRequest(start, end, nil, nil, searchType, 1, "clicks", false, dataState, aggregation, 0, nil)
-				if err := s.Quota.BumpSA(); err != nil {
-					return nil, errs.New(errs.CodeRateLimited, err.Error())
-				}
-				resp, err := cc.Svc.Searchanalytics.Query(siteURL, req).Context(ctx).Do()
+				resp, err := runQuery(ctx, s, cc, siteURL, scope, req)
 				if err != nil {
-					return nil, client.Translate(err)
+					return nil, err
 				}
-				out := map[string]any{"start": start, "end": end, "responseAggregationType": resp.ResponseAggregationType}
+				out := map[string]any{"start": start, "end": end, "scope": scope, "responseAggregationType": resp.ResponseAggregationType}
 				if len(resp.Rows) > 0 {
-					r := resp.Rows[0]
-					out["clicks"] = r.Clicks
-					out["impressions"] = r.Impressions
-					out["ctr"] = r.Ctr
-					out["position"] = r.Position
+					totals(out, resp.Rows[0], scope)
 				}
 				if rf.Compare != "" {
 					cs, ce, err := compareRange(start, end, rf.Compare)
@@ -417,20 +457,13 @@ Examples:
 						return nil, err
 					}
 					creq, _ := buildAnalyticsRequest(cs, ce, nil, nil, searchType, 1, "clicks", false, dataState, aggregation, 0, nil)
-					if err := s.Quota.BumpSA(); err != nil {
-						return nil, errs.New(errs.CodeRateLimited, err.Error())
-					}
-					cresp, err := cc.Svc.Searchanalytics.Query(siteURL, creq).Context(ctx).Do()
+					cresp, err := runQuery(ctx, s, cc, siteURL, scope, creq)
 					if err != nil {
-						return nil, client.Translate(err)
+						return nil, err
 					}
 					cmp := map[string]any{"start": cs, "end": ce, "mode": rf.Compare}
 					if len(cresp.Rows) > 0 {
-						r := cresp.Rows[0]
-						cmp["clicks"] = r.Clicks
-						cmp["impressions"] = r.Impressions
-						cmp["ctr"] = r.Ctr
-						cmp["position"] = r.Position
+						totals(cmp, cresp.Rows[0], scope)
 					}
 					out["comparison"] = cmp
 				}
@@ -441,27 +474,94 @@ Examples:
 			}
 			var out map[string]any
 			_ = json.Unmarshal(data, &out)
-			cols := []string{"start", "end", "clicks", "impressions", "ctr", "position"}
-			rows := []output.Row{{
-				"start": out["start"], "end": out["end"],
-				"clicks": out["clicks"], "impressions": out["impressions"],
-				"ctr": out["ctr"], "position": out["position"],
-			}}
+			cols := append([]string{"start", "end"}, metricColumns(scope)...)
+			row := output.Row{}
+			for _, k := range cols {
+				row[k] = out[k]
+			}
+			rows := []output.Row{row}
 			return emit(cmd, out, meta, cols, rows)
 		},
 	}
 	addRangeFlags(c, &rf)
-	c.Flags().StringVar(&searchType, "search-type", "web", "web|image|video|news|discover|googleNews")
+	c.Flags().StringVar(&searchType, "search-type", "web", "web|webMultimodal|image|video|news|discover|googleNews")
+	c.Flags().StringVar(&scope, "scope", "overall", scopeFlagHelp)
 	c.Flags().StringVar(&aggregation, "aggregation", "auto", "aggregation type: auto|byPage|byProperty")
 	c.Flags().StringVar(&dataState, "data-state", "final", "data freshness: final|all (all includes last ~2 days, not finalized)")
 	return c
 }
 
-func runQuery(ctx context.Context, s *State, cc *client.Client, siteURL string, req *searchconsole.SearchAnalyticsQueryRequest) (*searchconsole.SearchAnalyticsQueryResponse, error) {
+const scopeFlagHelp = "result scope: overall|generativeAi (generativeAi = AI Overviews/AI Mode/Discover AI only; web, webMultimodal or discover; data from 2026-05-18; no query/searchAppearance dimension or filter, no position)"
+
+// aiScopeSearchTypes are the search types the API accepts with scope=generativeAi.
+var aiScopeSearchTypes = []string{"web", "webMultimodal", "discover"}
+
+// aiScopeUnsupportedDims can be neither grouped nor filtered by with scope=generativeAi.
+var aiScopeUnsupportedDims = []string{"query", "searchAppearance"}
+
+// normalizeScope maps the --scope flag to the API value. "ai" and
+// "generative-ai" are accepted as shorthands for generativeAi.
+func normalizeScope(scope string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(scope)) {
+	case "", "overall":
+		return client.ScopeOverall, nil
+	case "generativeai", "generative-ai", "ai":
+		return client.ScopeGenerativeAI, nil
+	}
+	return "", errs.New(errs.CodeInvalidArgs, "--scope must be one of: overall, generativeAi")
+}
+
+// validateScope rejects combinations the API documents as unsupported for
+// generative AI data, so the user gets a clear message instead of a 400.
+// Verified live 2026-12-09: the API answers 400 for grouping or filtering by
+// query or searchAppearance under scope=generativeAi.
+func validateScope(scope, searchType string, dims, filterDims []string, orderBy string) error {
+	if scope != client.ScopeGenerativeAI {
+		return nil
+	}
+	if !contains(aiScopeSearchTypes, searchType) {
+		return errs.New(errs.CodeInvalidArgs, "--scope generativeAi requires --search-type web, webMultimodal or discover")
+	}
+	for _, d := range aiScopeUnsupportedDims {
+		if contains(dims, d) {
+			return errs.New(errs.CodeInvalidArgs, "--scope generativeAi does not support the "+d+" dimension").
+				WithHint("Generative AI data can be grouped by page, country, device, date or hour.")
+		}
+		if contains(filterDims, d) {
+			return errs.New(errs.CodeInvalidArgs, "--scope generativeAi does not support filtering by "+d).
+				WithHint("Generative AI data can be filtered by page, country or device.")
+		}
+	}
+	if orderBy == "position" {
+		return errs.New(errs.CodeInvalidArgs, "--order-by position is unavailable with --scope generativeAi").
+			WithHint("The API does not report average position for generative AI data.")
+	}
+	return nil
+}
+
+// metricColumns lists the metric columns for tabular output. Position is not
+// returned for generative AI data, so it is left out rather than shown as 0.
+func metricColumns(scope string) []string {
+	if scope == client.ScopeGenerativeAI {
+		return []string{"clicks", "impressions", "ctr"}
+	}
+	return []string{"clicks", "impressions", "ctr", "position"}
+}
+
+func totals(out map[string]any, r *searchconsole.ApiDataRow, scope string) {
+	out["clicks"] = r.Clicks
+	out["impressions"] = r.Impressions
+	out["ctr"] = r.Ctr
+	if scope != client.ScopeGenerativeAI {
+		out["position"] = r.Position
+	}
+}
+
+func runQuery(ctx context.Context, s *State, cc *client.Client, siteURL, scope string, req *searchconsole.SearchAnalyticsQueryRequest) (*searchconsole.SearchAnalyticsQueryResponse, error) {
 	if err := s.Quota.BumpSA(); err != nil {
 		return nil, errs.New(errs.CodeRateLimited, err.Error())
 	}
-	resp, err := cc.Svc.Searchanalytics.Query(siteURL, req).Context(ctx).Do()
+	resp, err := cc.QueryAnalytics(ctx, siteURL, scope, req)
 	if err != nil {
 		return nil, client.Translate(err)
 	}
@@ -473,7 +573,7 @@ func buildAnalyticsRequest(start, end string, dims []string, filters []string, s
 		StartDate:  start,
 		EndDate:    end,
 		Dimensions: dims,
-		SearchType: searchType,
+		Type:       searchType,
 		RowLimit:   limit,
 		StartRow:   startRow,
 	}

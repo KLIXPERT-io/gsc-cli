@@ -90,3 +90,66 @@ func TestValidateDataState(t *testing.T) {
 		}
 	}
 }
+
+func TestNormalizeScope(t *testing.T) {
+	cases := map[string]string{
+		"":              "overall",
+		"overall":       "overall",
+		"generativeAi":  "generativeAi",
+		"generativeai":  "generativeAi",
+		"generative-ai": "generativeAi",
+		"ai":            "generativeAi",
+	}
+	for in, want := range cases {
+		got, err := normalizeScope(in)
+		if err != nil || got != want {
+			t.Errorf("normalizeScope(%q) = %q, %v; want %q", in, got, err, want)
+		}
+	}
+	if _, err := normalizeScope("aiOverviews"); err == nil {
+		t.Error("normalizeScope(aiOverviews): expected error")
+	}
+}
+
+func TestValidateScope(t *testing.T) {
+	type tc struct {
+		scope, searchType string
+		dims, filterDims  []string
+		orderBy           string
+	}
+	ok := []tc{
+		{"overall", "image", []string{"query"}, []string{"query"}, "position"},
+		{"generativeAi", "web", []string{"page", "country", "device", "date", "hour"}, []string{"page", "country", "device"}, "clicks"},
+		{"generativeAi", "webMultimodal", []string{"page"}, nil, "ctr"},
+		{"generativeAi", "discover", nil, nil, "impressions"},
+	}
+	for _, c := range ok {
+		if err := validateScope(c.scope, c.searchType, c.dims, c.filterDims, c.orderBy); err != nil {
+			t.Errorf("validateScope(%+v): unexpected error: %v", c, err)
+		}
+	}
+	bad := []tc{
+		{"generativeAi", "image", []string{"page"}, nil, "clicks"},
+		{"generativeAi", "news", []string{"page"}, nil, "clicks"},
+		{"generativeAi", "googleNews", nil, nil, "clicks"},
+		{"generativeAi", "web", []string{"page", "query"}, nil, "clicks"},
+		{"generativeAi", "web", []string{"searchAppearance"}, nil, "clicks"},
+		{"generativeAi", "web", []string{"page"}, []string{"query"}, "clicks"},
+		{"generativeAi", "web", []string{"page"}, []string{"searchAppearance"}, "clicks"},
+		{"generativeAi", "web", []string{"page"}, nil, "position"},
+	}
+	for _, c := range bad {
+		if err := validateScope(c.scope, c.searchType, c.dims, c.filterDims, c.orderBy); err == nil {
+			t.Errorf("validateScope(%+v): expected error, got nil", c)
+		}
+	}
+}
+
+func TestMetricColumns(t *testing.T) {
+	if got := metricColumns("generativeAi"); contains(got, "position") {
+		t.Errorf("metricColumns(generativeAi) = %v, must not include position", got)
+	}
+	if got := metricColumns("overall"); !contains(got, "position") {
+		t.Errorf("metricColumns(overall) = %v, must include position", got)
+	}
+}

@@ -83,7 +83,7 @@ When scripting: check exit code first, then parse `stderr` for `error.code`. Do 
 | `config` | `get`, `set`, `path`, `list` |
 | `quota` | show current daily/rolling counters |
 
-Property identifiers use GSC's conventions: `sc-domain:example.com` (domain property) or `https://www.example.com/` (URL-prefix property — trailing slash required).
+Property identifiers use GSC's conventions: `sc-domain:example.com` (domain property), `https://www.example.com/` (URL-prefix property — trailing slash required), or `sc-creator-profile:…` (YouTube/Instagram/TikTok/X platform property — copy it from `gsc sites list`, which also shows `platform` and `handle`).
 
 ## Flags shared across commands
 
@@ -143,6 +143,14 @@ Filter groups — `(query~brand AND device=MOBILE) OR (country=usa)`:
 gsc analytics query sc-domain:example.com \
   --filter-group "query~brand,device=MOBILE" \
   --filter-group "country=usa"
+```
+
+Generative AI performance (AI Overviews, AI Mode, Discover AI) with `--scope generativeAi`. It works only with `--search-type web|webMultimodal|discover` and has data from 2026-05-18 onward. It returns clicks, impressions and CTR but no position and no `query` dimension, so the default dimension becomes `page`:
+
+```bash
+gsc analytics query sc-domain:example.com --scope generativeAi --dimensions page --limit 50
+gsc analytics query sc-domain:example.com --scope generativeAi --group-by date --output csv
+gsc analytics overview sc-domain:example.com --scope generativeAi --compare previous-period
 ```
 
 High-level overview for a property, fresh data, domain-rollup aggregation:

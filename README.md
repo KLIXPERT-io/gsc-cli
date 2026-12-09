@@ -190,6 +190,16 @@ gsc analytics query sc-domain:example.com \
 # Overview with fresh data / domain-rollup aggregation
 gsc analytics overview sc-domain:example.com --data-state all --aggregation byProperty
 
+# Generative AI performance (AI Overviews, AI Mode, Discover AI): top pages
+# --scope generativeAi works with --search-type web|webMultimodal|discover; data from 2026-05-18.
+# Clicks, impressions and CTR only: no position, no query dimension.
+gsc analytics query sc-domain:example.com --scope generativeAi --dimensions page --limit 50
+gsc analytics query sc-domain:example.com --scope generativeAi --search-type discover --group-by date
+gsc analytics overview sc-domain:example.com --scope generativeAi --compare previous-period
+
+# Platform properties (YouTube, Instagram, TikTok, X) appear in sites list with platform/handle
+gsc analytics query sc-creator-profile:tiktok.com/user/xyz --scope generativeAi --dimensions date
+
 # Inspect URLs in bulk
 cat urls.txt | gsc urls inspect sc-domain:example.com -
 

@@ -11,7 +11,6 @@ import (
 	"github.com/KLIXPERT-io/gsc-cli/internal/errs"
 	"github.com/KLIXPERT-io/gsc-cli/internal/output"
 	"github.com/spf13/cobra"
-	searchconsole "google.golang.org/api/searchconsole/v1"
 )
 
 func newSitesCmd() *cobra.Command {
@@ -29,7 +28,10 @@ func newSitesListCmd() *cobra.Command {
 Examples:
   gsc sites list
   gsc sites list --output csv
-  gsc sites list --no-cache`,
+  gsc sites list --no-cache
+
+Platform properties (YouTube, Instagram, TikTok, X) are listed with an
+sc-creator-profile: URL and their platform and handle.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
 			s := getState(cmd)
@@ -37,29 +39,32 @@ Examples:
 			if err != nil {
 				return err
 			}
-			key := cache.Key("sites.list", nil, "", identity)
+			key := cache.Key("sites.list.v2", nil, "", identity)
 			data, meta, err := cachedOrCall(ctx, s, key, s.Cfg.TTL(), func(ctx context.Context) (json.RawMessage, error) {
-				resp, err := c.Svc.Sites.List().Context(ctx).Do()
+				sites, err := c.ListSites(ctx)
 				if err != nil {
 					return nil, client.Translate(err)
 				}
 				_ = s.Quota.Bump("other", 1)
-				return json.Marshal(resp)
+				return json.Marshal(sites)
 			})
 			if err != nil {
 				return err
 			}
-			var resp searchconsole.SitesListResponse
-			if err := json.Unmarshal(data, &resp); err != nil {
+			var sites []client.Site
+			if err := json.Unmarshal(data, &sites); err != nil {
 				return errs.New(errs.CodeGeneric, err.Error())
 			}
-			var columns []string
+			columns := []string{"site_url", "permission_level", "platform", "handle"}
 			var rows []output.Row
-			columns = []string{"site_url", "permission_level"}
-			for _, e := range resp.SiteEntry {
-				rows = append(rows, output.Row{"site_url": e.SiteUrl, "permission_level": e.PermissionLevel})
+			for _, e := range sites {
+				row := output.Row{"site_url": e.SiteURL, "permission_level": e.PermissionLevel, "platform": "", "handle": ""}
+				if p := e.PlatformProperty; p != nil {
+					row["platform"], row["handle"] = p.Platform, p.Handle
+				}
+				rows = append(rows, row)
 			}
-			return emit(cmd, resp.SiteEntry, meta, columns, rows)
+			return emit(cmd, sites, meta, columns, rows)
 		},
 	}
 }
@@ -82,9 +87,9 @@ Examples:
 				return err
 			}
 			siteURL := args[0]
-			key := cache.Key("sites.get", []string{siteURL}, siteURL, identity)
+			key := cache.Key("sites.get.v2", []string{siteURL}, siteURL, identity)
 			data, meta, err := cachedOrCall(ctx, s, key, s.Cfg.TTL(), func(ctx context.Context) (json.RawMessage, error) {
-				resp, err := c.Svc.Sites.Get(siteURL).Context(ctx).Do()
+				resp, err := c.GetSite(ctx, siteURL)
 				if err != nil {
 					return nil, client.Translate(err)
 				}
@@ -94,7 +99,7 @@ Examples:
 			if err != nil {
 				return err
 			}
-			var e searchconsole.WmxSite
+			var e client.Site
 			_ = json.Unmarshal(data, &e)
 			return emit(cmd, e, meta, nil, nil)
 		},
